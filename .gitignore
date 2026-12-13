@@ -1,0 +1,6 @@
+/target
+/game_raw
+/output
+*.zip
+.DS_Store
+__pycache__/
