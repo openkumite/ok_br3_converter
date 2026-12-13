@@ -1,6 +1,7 @@
 /target
 /game_raw
 /output
+/okb3_export
 *.zip
 .DS_Store
 __pycache__/
