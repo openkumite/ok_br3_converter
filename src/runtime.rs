@@ -12,7 +12,7 @@
 //! | `audio/music/<Mnn>.adp` | each `STR/Mnn.PCM` (48 kHz stereo), SPU ADPCM, `.adp` v1 (`adpcm`) |
 //! | `movies/<NAME>.PSS` | each `STR/*.PSS` (the movies: MPEG-2 video and PCM sound), verbatim (the engine decodes them) |
 //! | `audio/se/<CHR\|CMN\|STG>/<BANK>.CFG`, `.WFP` | the sound banks (HD header in the CFG, SPU ADPCM body), verbatim |
-//! | `game/SLUS_202.12`, `game/image00/<path>` | the executable and every file of the `IMAGE00` archive, verbatim (the game logic's inputs) |
+//! | `game/<boot executable>`, `game/image00/<path>` | the executable and every file of the `IMAGE00` archive, verbatim (the game logic's inputs) |
 //! | `data/names.json` | the fighters' and stages' names from the executable |
 //!
 //! `manifest.json`: `game`, `format`, `source` ("bin", "iso", "chd"), `fighters` (`code`, `name`, `full`, `models`:
@@ -21,7 +21,7 @@
 
 use crate::adpcm;
 use crate::archive;
-use crate::disc::{BOOT_EXE, Disc, IsoEntry, WrongDisc};
+use crate::disc::{Disc, IsoEntry, Region, WrongDisc};
 use crate::files::{self, Files, MemOut};
 use crate::formats::misc::names;
 use crate::formats::model::{self, mot};
@@ -32,8 +32,8 @@ use std::fmt;
 /// The data format written (`manifest.json` `format`), for a reader to check.
 /// 1: models, music, sound banks, scripts and motion banks; 2: every archive file verbatim (`game/image00/**`).
 pub const FORMAT_VERSION: u32 = 2;
-/// `manifest.json` `game`.
-pub const GAME: &str = "Bloody Roar 3 (USA) SLUS-20212";
+/// US manifest identity, retained for existing callers.
+pub const GAME: &str = Region::Usa.game();
 /// The music's sample rate and its channel interleave on the disc.
 pub const MUSIC_RATE: u32 = 48_000;
 pub const MUSIC_INTERLEAVE: usize = 0x200;
@@ -44,7 +44,7 @@ pub enum Error {
     Io(String),
     /// Data that is not what the converter expects.
     Format(String),
-    /// A readable disc, but not Bloody Roar 3 (USA); `found` says what it is.
+    /// A readable disc, but not Bloody Roar 3 (USA or Europe); `found` says what it is.
     WrongDisc { found: String },
     /// The output sink refused a file.
     Sink(String),
@@ -59,7 +59,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "read error: {e}"),
             Error::Format(e) => write!(f, "{e}"),
-            Error::WrongDisc { found } => write!(f, "this is not Bloody Roar 3 (USA, SLUS-20212): {found}"),
+            Error::WrongDisc { found } => write!(f, "this is not Bloody Roar 3 (USA SLUS-20212 or Europe SLES-50203): {found}"),
             Error::Sink(e) => write!(f, "could not write: {e}"),
             Error::Cancelled => write!(f, "cancelled"),
         }
@@ -131,12 +131,16 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// The disc on `src`, checked to be Bloody Roar 3 (USA).
+/// The disc on `src`, checked to be Bloody Roar 3 (USA or Europe).
 pub fn open(src: Box<dyn crate::disc::Sectors>) -> Result<Disc> {
-    Disc::open_checked(src).map_err(|e| match e {
+    Disc::open_checked(src).map_err(disc_error)
+}
+
+fn disc_error(e: WrongDisc) -> Error {
+    match e {
         WrongDisc::Unreadable(e) => Error::Format(e),
         WrongDisc::Other(found) => Error::WrongDisc { found },
-    })
+    }
 }
 
 enum Task {
@@ -168,6 +172,7 @@ impl Task {
 
 pub struct Converter {
     disc: Disc,
+    region: Region,
     iso: Vec<IsoEntry>,
     archive: Vec<archive::Entry>,
     dat: IsoEntry,
@@ -185,7 +190,7 @@ pub struct Converter {
 impl Converter {
     /// Reads the disc's file system and the archive's table: the steps are known from here.
     pub fn new(mut disc: Disc) -> Result<Converter> {
-        let iso = disc.list().map_err(|e| Error::Io(format!("{e:#}")))?;
+        let (iso, region) = disc.checked_index().map_err(disc_error)?;
         let find = |name: &str| iso.iter().find(|e| e.path.eq_ignore_ascii_case(name)).cloned();
         let tbl = find("IMAGE00.TBL").ok_or_else(|| Error::Format("IMAGE00.TBL missing".into()))?;
         let dat = find("IMAGE00.DAT").ok_or_else(|| Error::Format("IMAGE00.DAT missing".into()))?;
@@ -209,6 +214,7 @@ impl Converter {
         tasks.push(Task::Finish);
         Ok(Converter {
             disc,
+            region,
             iso,
             archive,
             dat,
@@ -305,7 +311,7 @@ impl Converter {
             Task::Finish => {
                 self.files = Files::new();
                 let m = json!({
-                    "game": GAME,
+                    "game": self.region.game(),
                     "format": FORMAT_VERSION,
                     "source": self.disc.source(),
                     "fighters": self.fighters,
@@ -341,7 +347,7 @@ impl Converter {
 
     fn load(&mut self) -> Result<()> {
         let io = |e: anyhow::Error| Error::Io(format!("{e:#}"));
-        for name in [BOOT_EXE, "SYSTEM.CNF"] {
+        for name in [self.region.executable(), "SYSTEM.CNF"] {
             if let Some(e) = self.iso.iter().find(|e| e.path == name).cloned() {
                 let d = self.disc.read(e.lba, e.size).map_err(io)?;
                 self.files.insert(format!("disc/{name}"), d);
@@ -376,12 +382,13 @@ impl Converter {
                 copies.push((p.to_string(), format!("game/{p}")));
             }
         }
-        copies.push((format!("disc/{BOOT_EXE}"), format!("game/{BOOT_EXE}")));
+        let exe = self.region.executable();
+        copies.push((format!("disc/{exe}"), format!("game/{exe}")));
         for (from, to) in copies {
             let data = self.files.read(&from).map_err(format)?.to_vec();
             self.put(sink, &to, &data)?;
         }
-        self.names = names::extract(self.files.read(&format!("disc/{BOOT_EXE}")).map_err(format)?);
+        self.names = names::extract_for(self.files.read(&format!("disc/{exe}")).map_err(format)?, self.region);
         let text = serde_json::to_string_pretty(&self.names).map_err(|e| Error::Format(e.to_string()))?;
         self.put(sink, "data/names.json", text.as_bytes())
     }
@@ -408,6 +415,63 @@ mod tests {
         root[25] = 2;
         root[32] = 1;
         iso
+    }
+
+    // A minimal file system with an empty archive. No original disc data is needed.
+    fn fixture(cnf: &str, exe: &str) -> Box<MemorySectors> {
+        let mut iso = tiny_iso("PLAYSTATION", crate::disc::VOLUME_ID);
+        iso.resize(22 * 2048, 0);
+        let mut offset = 17 * 2048;
+        for (i, (name, data)) in [
+            ("SYSTEM.CNF", cnf.as_bytes()),
+            (exe, b"fixture" as &[u8]),
+            ("IMAGE00.TBL", &[0; 16]),
+            ("IMAGE00.DAT", &[0]),
+        ].iter().enumerate() {
+            let lba = 18 + i;
+            let name = format!("{name};1");
+            let len = (33 + name.len()).next_multiple_of(2);
+            let record = &mut iso[offset..offset + len];
+            record[0] = len as u8;
+            record[2..6].copy_from_slice(&(lba as u32).to_le_bytes());
+            record[10..14].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            record[32] = name.len() as u8;
+            record[33..33 + name.len()].copy_from_slice(name.as_bytes());
+            iso[lba * 2048..lba * 2048 + data.len()].copy_from_slice(data);
+            offset += len;
+        }
+        Box::new(MemorySectors { data: iso, raw: false })
+    }
+
+    #[test]
+    fn exports_keep_the_boot_region() {
+        for (cnf, exe, game) in [
+            ("BOOT2 = cdrom0:\\SLUS_202.12;1\r\n", "SLUS_202.12", "Bloody Roar 3 (USA) SLUS-20212"),
+            ("BOOT2 = cdrom0:\\SLES_502.03;1\r\nVMODE = PAL\r\n", "SLES_502.03", "Bloody Roar 3 (Europe) SLES-50203"),
+        ] {
+            let mut sink = MemorySink::default();
+            let disc = open(fixture(cnf, exe)).unwrap();
+            Converter::new(disc).unwrap().run(&mut sink, &mut |_| true).unwrap();
+            let manifest: Value = serde_json::from_slice(&sink.files["manifest.json"]).unwrap();
+            let names: Value = serde_json::from_slice(&sink.files["data/names.json"]).unwrap();
+            assert_eq!(manifest["game"], game);
+            assert_eq!(manifest["format"], 2);
+            assert_eq!(names["source"], exe);
+            assert_eq!(sink.files[&format!("game/{exe}")], b"fixture");
+            assert_eq!(sink.files.keys().filter(|p| p.starts_with("game/")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn reject_mismatched_or_ambiguous_boot_targets() {
+        for cnf in [
+            "BOOT2 = cdrom0:\\SLUS_202.12;1",
+            "BOOT2 = cdrom0:\\SLES_502.031;1",
+            "BOOT2 = cdrom0:\\OTHER;1\nNOTE = SLES_502.03",
+            "BOOT2 = cdrom0:\\SLES_502.03;1\nBOOT2 = cdrom0:\\OTHER;1",
+        ] {
+            assert!(matches!(open(fixture(cnf, "SLES_502.03")), Err(Error::WrongDisc { .. })));
+        }
     }
 
     #[test]

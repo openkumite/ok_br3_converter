@@ -1,6 +1,12 @@
 # ok_br3_converter (`okconv-br3`)
 
-Rust CLI that converts the assets of **Bloody Roar 3** (PS2, NTSC-U, SLUS_202.12) into modern formats and builds an HTML5 gallery to browse them.
+Rust CLI that converts the assets of **Bloody Roar 3** (PS2, USA or Europe) into modern formats and builds an HTML5 gallery to browse them.
+
+Both the gallery and runtime exporter read the US (NTSC-U, `SLUS_202.12`) and European
+(PAL, `SLES_502.03`) discs. Runtime conversion verifies the boot target in `SYSTEM.CNF`
+and keeps the original executable under `game/`. The format 2 manifest identifies the
+disc as `Bloody Roar 3 (USA) SLUS-20212` or `Bloody Roar 3 (Europe) SLES-50203`.
+The player must support the corresponding regional executable.
 
 Requires: Rust (2024 edition), `ffmpeg` on PATH (for music/video/SFX compression).
 
@@ -16,10 +22,11 @@ cargo build --release
 ./target/release/okconv-br3 serve
 ```
 
-For OpenKumiteBeast (what the game's setup screen writes, ~22 s, no ffmpeg):
+To export a pack for OpenKumite without ffmpeg, run either command in a fresh output directory.
 
 ```sh
 ./target/release/okconv-br3 runtime "game_raw/Bloody Roar 3 (USA).bin" -o ../okb3_export
+./target/release/okconv-br3 runtime "game_raw/Bloody Roar 3 (Europe).bin" -o ../okb3_europe
 ```
 
 As a library: `ok_br3_converter = { path = "...", default-features = false, features = ["runtime"] }` gives

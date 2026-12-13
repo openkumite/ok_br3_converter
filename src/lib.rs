@@ -1,4 +1,4 @@
-//! Bloody Roar 3 (PS2, NTSC-U, SLUS_202.12) converter.
+//! Bloody Roar 3 (PS2, USA and Europe) converter.
 //!
 //! The library holds the disc reader (`disc`), the `IMAGE00` archive (`archive`), the format decoders (`formats`) and,
 //! with the feature `runtime`, `runtime::Converter`: the game's runtime data for OpenKumiteBeast from a disc image,

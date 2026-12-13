@@ -1,11 +1,50 @@
 //! The disc: CD sectors from any source (`Sectors`: a raw 2352-byte `.bin`, MODE1 or MODE2, or a 2048-byte `.iso`)
-//! and its ISO 9660 file system; `open_checked` makes sure it is Bloody Roar 3 (USA).
+//! and its ISO 9660 file system; `open_checked` makes sure it is a supported Bloody Roar 3 disc.
 use anyhow::{Context, Result, bail};
 
 /// The volume id of the game's disc.
 pub const VOLUME_ID: &str = "BLOODY_ROAR_3";
-/// The executable SYSTEM.CNF boots.
+/// The US executable (kept for existing callers).
 pub const BOOT_EXE: &str = "SLUS_202.12";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Usa,
+    Europe,
+}
+
+impl Region {
+    pub const fn executable(self) -> &'static str {
+        match self {
+            Self::Usa => BOOT_EXE,
+            Self::Europe => "SLES_502.03",
+        }
+    }
+
+    pub const fn game(self) -> &'static str {
+        match self {
+            Self::Usa => "Bloody Roar 3 (USA) SLUS-20212",
+            Self::Europe => "Bloody Roar 3 (Europe) SLES-50203",
+        }
+    }
+
+    /// Match the actual BOOT2 target, never a serial elsewhere in SYSTEM.CNF.
+    pub fn from_cnf(cnf: &[u8]) -> Option<Self> {
+        let text = String::from_utf8_lossy(cnf);
+        let mut boots = text.lines().filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            key.trim().eq_ignore_ascii_case("BOOT2").then(|| value.trim())
+        });
+        let path = boots.next()?.to_ascii_uppercase();
+        if boots.next().is_some() {
+            return None;
+        }
+        let name = path.strip_prefix("CDROM0:")?.trim_start_matches(['\\', '/']);
+        let name = name.strip_suffix(";1").unwrap_or(name);
+        [Self::Usa, Self::Europe].into_iter().find(|region| region.executable() == name)
+    }
+}
+
 /// A raw sector.
 pub const RAW_SECTOR: usize = 2352;
 
@@ -44,11 +83,12 @@ pub struct IsoEntry {
 pub struct Disc {
     src: Box<dyn Sectors>,
     buf: Vec<u8>,
+    checked: Option<(Vec<IsoEntry>, Region)>,
 }
 
 impl Disc {
     pub fn new(src: Box<dyn Sectors>) -> Disc {
-        Disc { src, buf: vec![0; RAW_SECTOR] }
+        Disc { src, buf: vec![0; RAW_SECTOR], checked: None }
     }
 
     /// An image file (`.bin` / `.iso`), its sector size told by the primary volume descriptor at sector 16.
@@ -69,11 +109,19 @@ impl Disc {
         bail!("not a recognised CD/DVD image: {}", path.display())
     }
 
-    /// The disc on `src`, checked to be Bloody Roar 3 (USA): the volume id and SYSTEM.CNF booting `BOOT_EXE`.
+    /// Check the volume, boot configuration and corresponding executable.
     /// Err names what the disc is otherwise (`Error`'s `WrongDisc` in `runtime`).
     pub fn open_checked(src: Box<dyn Sectors>) -> std::result::Result<Disc, WrongDisc> {
         let mut disc = Disc::new(src);
-        let pvd = disc.read_sector(16).map_err(|e| WrongDisc::Unreadable(format!("{e:#}")))?;
+        disc.checked = Some(disc.checked_index()?);
+        Ok(disc)
+    }
+
+    pub(crate) fn checked_index(&mut self) -> std::result::Result<(Vec<IsoEntry>, Region), WrongDisc> {
+        if let Some(index) = self.checked.take() {
+            return Ok(index);
+        }
+        let pvd = self.read_sector(16).map_err(|e| WrongDisc::Unreadable(format!("{e:#}")))?;
         if &pvd[1..6] != b"CD001" {
             return Err(WrongDisc::Unreadable("no ISO 9660 file system".into()));
         }
@@ -82,13 +130,17 @@ impl Disc {
         if system != "PLAYSTATION" || volume != VOLUME_ID {
             return Err(WrongDisc::Other(format!("system \"{system}\", volume \"{volume}\" (Bloody Roar 3 says PLAYSTATION, {VOLUME_ID})")));
         }
-        let iso = disc.list().map_err(|e| WrongDisc::Unreadable(format!("{e:#}")))?;
-        let cnf = iso.iter().find(|e| e.path.eq_ignore_ascii_case("SYSTEM.CNF")).cloned();
-        let cnf = cnf.and_then(|c| disc.read(c.lba, c.size).ok()).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-        if !cnf.contains(BOOT_EXE) || !iso.iter().any(|e| e.path == BOOT_EXE) {
-            return Err(WrongDisc::Other(format!("SYSTEM.CNF does not boot {BOOT_EXE}")));
+        let iso = self.list().map_err(|e| WrongDisc::Unreadable(format!("{e:#}")))?;
+        let cnf = iso.iter().find(|e| e.path.eq_ignore_ascii_case("SYSTEM.CNF") && e.size <= 65536)
+            .ok_or_else(|| WrongDisc::Other("missing or invalid SYSTEM.CNF".into()))?;
+        let data = self.read(cnf.lba, cnf.size).map_err(|e| WrongDisc::Unreadable(format!("{e:#}")))?;
+        let region = Region::from_cnf(&data).ok_or_else(|| WrongDisc::Other(format!(
+            "SYSTEM.CNF must boot {} or {}", Region::Usa.executable(), Region::Europe.executable()
+        )))?;
+        if !iso.iter().any(|e| e.path == region.executable() && e.size > 0) {
+            return Err(WrongDisc::Other(format!("missing SYSTEM.CNF target {}", region.executable())));
         }
-        Ok(disc)
+        Ok((iso, region))
     }
 
     pub fn raw(&self) -> bool {

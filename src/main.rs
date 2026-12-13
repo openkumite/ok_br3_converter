@@ -83,7 +83,6 @@ fn runtime(image: &Path, out: &Path) -> Result<()> {
         }
     }
     let disc = disc::Disc::open(image)?;
-    let disc = disc::Disc::open_checked(disc.into_sectors()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let t = std::time::Instant::now();
     let conv = runtime::Converter::new(disc)?;
     let mut last = std::time::Instant::now();

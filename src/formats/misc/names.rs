@@ -1,4 +1,4 @@
-//! Name tables pulled from the game executable (SLUS_202.12) for nicer gallery labels.
+//! Name tables pulled from the game executable for nicer gallery labels.
 //!
 //! * `chr/<code>/tbl00.bin` strings give the character folder order (cmn, ali, bak, ...).
 //! * A table of 10-byte entries starting with "COMMON" lists display names in the same order
@@ -10,6 +10,9 @@
 use serde_json::{Map, Value, json};
 
 fn cstr_at(d: &[u8], o: usize, max: usize) -> String {
+    if o >= d.len() {
+        return String::new();
+    }
     let end = d[o..(o + max).min(d.len())].iter().position(|&c| c == 0).map(|p| o + p).unwrap_or((o + max).min(d.len()));
     String::from_utf8_lossy(&d[o..end]).to_string()
 }
@@ -32,6 +35,10 @@ fn titlecase(s: &str) -> String {
 }
 
 pub fn extract(elf: &[u8]) -> Value {
+    extract_for(elf, crate::disc::Region::Usa)
+}
+
+pub fn extract_for(elf: &[u8], region: crate::disc::Region) -> Value {
     // character folder codes, in table order
     let mut codes: Vec<String> = Vec::new();
     for o in find(elf, b"/tbl00.bin\0") {
@@ -98,7 +105,7 @@ pub fn extract(elf: &[u8]) -> Value {
     groups.insert("CMN".into(), json!("Common"));
     groups.insert("ISSHIKI".into(), json!("Menus and Demo"));
     json!({
-        "source": "SLUS_202.12",
+        "source": region.executable(),
         "notes": [
             "Character names: ELF name table (COMMON, ALICE, ...) aligned with the chr/<code>/tbl00.bin path table; both start with the common entry.",
             "Stage names: ELF stage select table (-RANDOM-, -DINO MUSEUM-, ...); entry N is assumed to be STG/00N (probable, not verified in code)."

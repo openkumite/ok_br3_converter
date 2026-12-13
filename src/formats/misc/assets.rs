@@ -192,11 +192,19 @@ fn gf_assets(ctx: &Ctx) -> Vec<Asset> {
 
 fn names_asset(ctx: &Ctx) -> Option<Asset> {
     let disc = ctx.disc();
-    let elf = fs::read_dir(&disc).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_uppercase().starts_with("SLUS_"))
-    })?;
-    let d = fs::read(&elf).ok()?;
-    let doc = super::names::extract(&d);
+    use crate::disc::Region;
+    let region = match fs::read(disc.join("SYSTEM.CNF")) {
+        Ok(cnf) => Region::from_cnf(&cnf)?,
+        // A partial extraction may only have the executable. Do not guess between two regions.
+        Err(_) => match (disc.join(Region::Usa.executable()).is_file(), disc.join(Region::Europe.executable()).is_file()) {
+            (true, false) => Region::Usa,
+            (false, true) => Region::Europe,
+            _ => return None,
+        },
+    };
+    let n = region.executable();
+    let d = fs::read(disc.join(n)).ok()?;
+    let doc = super::names::extract_for(&d, region);
     let file = "data/names.json".to_string();
     // names.js lets index.html pick the labels up from file:// too
     let js = format!("window.BR3_NAMES={};", serde_json::to_string(&doc).ok()?);
@@ -207,7 +215,6 @@ fn names_asset(ctx: &Ctx) -> Option<Asset> {
         eprintln!("[misc] names.json: {e:#}");
         return None;
     }
-    let n = elf.file_name().unwrap().to_string_lossy().to_string();
     Some(Asset {
         kind: "other".into(),
         name: "Character and stage names".into(),
