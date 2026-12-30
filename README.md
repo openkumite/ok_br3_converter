@@ -4,7 +4,7 @@ Rust CLI that converts the assets of **Bloody Roar 3** (PS2, USA or Europe) into
 
 Both the gallery and runtime exporter read the US (NTSC-U, `SLUS_202.12`) and European
 (PAL, `SLES_502.03`) discs. Runtime conversion verifies the boot target in `SYSTEM.CNF`
-and keeps the original executable under `game/`. The format 2 manifest identifies the
+and keeps the executable's tables, without its code, under `game/`. The format 2 manifest identifies the
 disc as `Bloody Roar 3 (USA) SLUS-20212` or `Bloody Roar 3 (Europe) SLES-50203`.
 The player must support the corresponding regional executable.
 

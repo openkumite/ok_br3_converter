@@ -12,7 +12,7 @@
 //! | `audio/music/<Mnn>.adp` | each `STR/Mnn.PCM` (48 kHz stereo), SPU ADPCM, `.adp` v1 (`adpcm`) |
 //! | `movies/<NAME>.PSS` | each `STR/*.PSS` (the movies: MPEG-2 video and PCM sound), verbatim (the engine decodes them) |
 //! | `audio/se/<CHR\|CMN\|STG>/<BANK>.CFG`, `.WFP` | the sound banks (HD header in the CFG, SPU ADPCM body), verbatim |
-//! | `game/<boot executable>`, `game/image00/<path>` | the executable and every file of the `IMAGE00` archive, verbatim (the game logic's inputs) |
+//! | `game/<boot executable>`, `game/image00/<path>` | the data of the executable at its place, its code zeroed (`without_code`), and every file of the `IMAGE00` archive, verbatim (the game logic's inputs) |
 //! | `data/names.json` | the fighters' and stages' names from the executable |
 //!
 //! `manifest.json`: `game`, `format`, `source` ("bin", "iso", "chd"), `fighters` (`code`, `name`, `full`, `models`:
@@ -383,7 +383,8 @@ impl Converter {
             }
         }
         let exe = self.region.executable();
-        copies.push((format!("disc/{exe}"), format!("game/{exe}")));
+        let data = without_code(self.files.read(&format!("disc/{exe}")).map_err(format)?)?;
+        self.put(sink, &format!("game/{exe}"), &data)?;
         for (from, to) in copies {
             let data = self.files.read(&from).map_err(format)?.to_vec();
             self.put(sink, &to, &data)?;
@@ -392,6 +393,25 @@ impl Converter {
         let text = serde_json::to_string_pretty(&self.names).map_err(|e| Error::Format(e.to_string()))?;
         self.put(sink, "data/names.json", text.as_bytes())
     }
+}
+
+/// An ELF file with every section that is run zeroed: the game's tables stay where they are, its program goes.
+fn without_code(exe: &[u8]) -> Result<Vec<u8>> {
+    let bad = || Error::Format("the executable has no sections".into());
+    let word = |at: usize| exe.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(bad);
+    let (table, count) = (word(32)?, word(48)? & 0xffff);
+    if !exe.starts_with(b"\x7fELF") || table == 0 || count == 0 {
+        return Err(bad());
+    }
+    let mut out = exe.to_vec();
+    for section in (0..count).map(|n| table + n * 40) {
+        // (type 8 has no bytes in the file, flag 4 is code)
+        if word(section + 4)? != 8 && word(section + 8)? & 4 != 0 {
+            let at = word(section + 16)?;
+            out.get_mut(at..at + word(section + 20)?).ok_or_else(bad)?.fill(0);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -417,6 +437,27 @@ mod tests {
         iso
     }
 
+    /// An ELF file of two sections, "code" and "data".
+    fn program() -> Vec<u8> {
+        let mut exe = vec![0; 60];
+        exe[..4].copy_from_slice(b"\x7fELF");
+        exe[32] = 60;
+        exe[48] = 2;
+        for (flags, at) in [(6, 140), (3, 144)] {
+            exe.extend([0, 1, flags, 0, at, 4, 0, 0, 0, 0].iter().flat_map(|w: &u32| w.to_le_bytes()));
+        }
+        exe.extend(b"codedata");
+        exe
+    }
+
+    #[test]
+    fn a_program_loses_its_code() {
+        let (from, to) = (program(), without_code(&program()).unwrap());
+        assert_eq!(to[..140], from[..140]);
+        assert_eq!(&to[140..], b"\0\0\0\0data");
+        assert!(without_code(b"fixture").is_err() && without_code(&from[..100]).is_err());
+    }
+
     // A minimal file system with an empty archive. No original disc data is needed.
     fn fixture(cnf: &str, exe: &str) -> Box<MemorySectors> {
         let mut iso = tiny_iso("PLAYSTATION", crate::disc::VOLUME_ID);
@@ -424,7 +465,7 @@ mod tests {
         let mut offset = 17 * 2048;
         for (i, (name, data)) in [
             ("SYSTEM.CNF", cnf.as_bytes()),
-            (exe, b"fixture" as &[u8]),
+            (exe, &program()),
             ("IMAGE00.TBL", &[0; 16]),
             ("IMAGE00.DAT", &[0]),
         ].iter().enumerate() {
@@ -457,7 +498,7 @@ mod tests {
             assert_eq!(manifest["game"], game);
             assert_eq!(manifest["format"], 2);
             assert_eq!(names["source"], exe);
-            assert_eq!(sink.files[&format!("game/{exe}")], b"fixture");
+            assert_eq!(sink.files[&format!("game/{exe}")], without_code(&program()).unwrap());
             assert_eq!(sink.files.keys().filter(|p| p.starts_with("game/")).count(), 1);
         }
     }
